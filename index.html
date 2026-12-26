@@ -333,8 +333,23 @@ function erpGrab(SITE) {
     note.textContent = 'Reading CAE results...';
     if (click('my cae result')) { await sleep(3500); data.tables = data.tables.concat(tables()); }
     else data.missed.push('My CAE Result');
-    note.textContent = 'Done. Opening your dashboard...';
-    location.href = SITE.split('#')[0] + '#erp=' + encodeURIComponent(JSON.stringify(data));
+    data.tables = data.tables.map(function (t) {
+      var head = t[0].map(clean), who = head.indexOf('staff name'), code = head.indexOf('staff code'), st = head.indexOf('attendance status');
+      if (code < 0 || st < 0) return t;
+      var seen = {};
+      t.slice(1).forEach(function (r) {
+        var key = r[code] + '|' + r[st];
+        if (!seen[key]) seen[key] = [r[who] || '', r[code], r[st], 0];
+        seen[key][3]++;
+      });
+      return [['Staff Name', 'Staff Code', 'Attendance Status', 'Count']].concat(Object.values(seen));
+    });
+    var url = SITE.split('#')[0] + '#erp=' + encodeURIComponent(JSON.stringify(data));
+    note.textContent = 'Done. If your dashboard does not open in a few seconds, tap here: ';
+    var link = document.createElement('a');
+    link.href = url; link.textContent = 'Open dashboard'; link.style.cssText = 'color:#fff;font-weight:bold;text-decoration:underline';
+    note.appendChild(link);
+    location.assign(url);
   })();
 }
 const erpBookmark = 'javascript:(' + erpGrab.toString().replace(/\n\s*/g, ' ') + ')(' + JSON.stringify(location.origin + location.pathname + '#connect') + ')';
@@ -353,7 +368,8 @@ function erpSubjects(tables) {
       const here = /^(present|p|on ?duty|od)$/.test(s);
       if (!here && !/^(absent|a|leave)$/.test(s)) continue;
       const x = by[r[code]] ||= { erp: String(r[code]), name: String(r[who] || r[code]).slice(0, 80), attended: 0, total: 0 };
-      x.total++; if (here) x.attended++;
+      const count = head.indexOf('count') < 0 ? 1 : Number(r[head.indexOf('count')]) || 0;
+      x.total += count; if (here) x.attended += count;
     }
   }
   return Object.values(by);
