@@ -278,27 +278,68 @@ render();
 const GOOGLE_CLIENT_ID = '';   // paste the ID ending in .apps.googleusercontent.com
 const ERP_ORIGIN = 'https://erp.sathyabama.ac.in';
 
-/* Runs on the ERP page when the bookmark is tapped. Reads only what is on screen. */
+/* Runs on the ERP page when the bookmark is tapped. It opens the pages itself and reads them. */
 function erpGrab(SITE) {
   if (location.hostname !== 'erp.sathyabama.ac.in') { location.href = 'https://erp.sathyabama.ac.in/'; return; }
-  var text = document.body.innerText;
-  var num = function (re) { var m = text.match(re); return m ? Number(m[1]) : null; };
-  var data = { type: 'erp-sync', id: Date.now(),
-    present: num(/Total Present\s*:?\s*(\d+)/i), absent: num(/Total Absent\s*:?\s*(\d+)/i),
-    tables: Array.from(document.querySelectorAll('table')).filter(function (t) { return t.offsetParent; }).map(function (t) {
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+  var clean = function (s) { return (s || '').replace(/\s+/g, ' ').trim().toLowerCase(); };
+  var click = function (label) {
+    var all = Array.from(document.querySelectorAll('a,button,div,span,li,h5,h6,p')).filter(function (n) { return n.offsetParent && clean(n.innerText) === label; });
+    if (!all.length) return false;
+    all[all.length - 1].click();
+    return true;
+  };
+  var tables = function () {
+    return Array.from(document.querySelectorAll('table')).filter(function (t) { return t.offsetParent && !t.closest('[class*=datepicker],[class*=calendar]'); }).map(function (t) {
       return Array.from(t.rows).map(function (r) { return Array.from(r.cells).map(function (c) { return c.innerText.trim(); }); });
-    }) };
-  var win = window.open(SITE, 'erpsync');
-  if (!win) { alert('Allow pop-ups for the ERP, then tap the bookmark again.'); return; }
-  var origin = new URL(SITE).origin, tries = 0;
-  var timer = setInterval(function () { win.postMessage(data, origin); if (++tries > 40) clearInterval(timer); }, 500);
-  window.addEventListener('message', function done(e) {
-    if (e.origin === origin && e.data === 'erp-got-it') { clearInterval(timer); window.removeEventListener('message', done); }
-  });
+    }).filter(function (t) { return t.length > 1; });
+  };
+  var dates = function () {
+    return Array.from(document.querySelectorAll('input')).filter(function (i) { return i.offsetParent && /^\d\d\/\d\d\/\d{4}$/.test(i.value); });
+  };
+  var put = function (input, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+    ['input', 'change', 'blur'].forEach(function (n) { input.dispatchEvent(new Event(n, { bubbles: true })); });
+  };
+  var note = document.createElement('div');
+  note.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:99999;background:#111;color:#fff;padding:14px;border-radius:10px;font:14px sans-serif';
+  document.body.appendChild(note);
+  (async function () {
+    var data = { type: 'erp-sync', id: Date.now(), present: null, absent: null, tables: [], missed: [] };
+    var start = null;
+    note.textContent = 'Reading attendance totals...';
+    if (click('daily attendance')) {
+      await sleep(2500);
+      click('search'); await sleep(2000);
+      click('attendance summary'); await sleep(800);
+      var text = document.body.innerText;
+      var p = text.match(/Total Present\s*:?\s*(\d+)/i), a = text.match(/Total Absent\s*:?\s*(\d+)/i), s = text.match(/Start\s*Date\s*:?\s*(\d\d\/\d\d\/\d{4})/i);
+      if (p && a) { data.present = Number(p[1]); data.absent = Number(a[1]); }
+      if (s) start = s[1];
+    } else data.missed.push('Daily Attendance');
+    note.textContent = 'Reading hourly attendance...';
+    if (click('hourly attendance')) {
+      await sleep(2500);
+      var d = dates();
+      if (start && d.length > 1) {
+        var now = new Date(), two = function (n) { return String(n).padStart(2, '0'); };
+        put(d[1], two(now.getDate()) + '/' + two(now.getMonth() + 1) + '/' + now.getFullYear());
+        put(d[0], start);
+      }
+      click('search'); await sleep(3500);
+      click('attendance detail'); await sleep(800);
+      data.tables = data.tables.concat(tables());
+    } else data.missed.push('Hourly Attendance');
+    note.textContent = 'Reading CAE results...';
+    if (click('my cae result')) { await sleep(3500); data.tables = data.tables.concat(tables()); }
+    else data.missed.push('My CAE Result');
+    note.textContent = 'Done. Opening your dashboard...';
+    location.href = SITE.split('#')[0] + '#erp=' + encodeURIComponent(JSON.stringify(data));
+  })();
 }
 const erpBookmark = 'javascript:(' + erpGrab.toString().replace(/\n\s*/g, ' ') + ')(' + JSON.stringify(location.origin + location.pathname + '#connect') + ')';
 
-let erpData = null, erpLastId = 0;
+let erpData = null;
 try { erpData = JSON.parse(localStorage.getItem('sist-ledger-erp')); } catch {}
 
 function erpSubjects(tables) {
@@ -319,14 +360,15 @@ function erpSubjects(tables) {
 }
 function erpPanel() {
   let out = '<div class="panel page-panel"><h2>Sync from Sathyabama ERP</h2>' +
-    '<ol><li>Copy the code below and save it as a bookmark address.</li><li>Log in to the ERP, open Hourly Attendance, pick your dates and search.</li><li>Tap the bookmark and allow the pop-up.</li></ol>' +
+    '<ol><li>Copy the code below and save it as a bookmark address.</li><li>Log in to the ERP.</li><li>Tap the bookmark and wait about 20 seconds.</li></ol>' +
     '<div class="actions">' + button('Copy bookmark code', 'erp-copy', 'primary') + '<a class="button secondary" href="' + ERP_ORIGIN + '" target="_blank" rel="noopener">Open ERP</a></div>';
   if (erpData) {
     const list = erpSubjects(erpData.tables);
+    if (erpData.missed?.length) out += '<div class="callout">Could not open: ' + esc(erpData.missed.join(', ')) + '. Start from the ERP page that shows the student menu.</div>';
     if (erpData.present != null && erpData.absent != null)
       out += '<p>ERP overall: ' + erpData.present + ' present, ' + erpData.absent + ' absent.</p>';
     if (list.length) out += '<ul class="rule-list">' + list.map(s => '<li>' + esc(s.name) + ': ' + s.attended + ' of ' + s.total + '</li>').join('') + '</ul>' + button('Add these to my register', 'erp-apply', 'primary');
-    else out += '<div class="callout">No hourly attendance rows found on that page.</div>';
+    else out += '<div class="callout">No hourly attendance rows found yet.</div>';
     out += erpData.tables.filter(r => r.length > 1).map(r => '<details><summary>Table read from the ERP (' + (r.length - 1) + ' rows)</summary><div style="overflow-x:auto"><table>' +
       r.map(c => '<tr>' + c.map(v => '<td style="padding:4px 8px">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table></div></details>').join('');
   }
@@ -357,15 +399,20 @@ document.getElementById('edit-form').addEventListener('submit', () => {
   setTimeout(() => { tags.forEach(([id, erp]) => { const s = state.subjects.find(x => x.id === id); if (s) s.erp = erp; }); save(); });
 }, true);
 
-window.addEventListener('message', e => {
-  if (e.origin !== ERP_ORIGIN || e.data?.type !== 'erp-sync' || !Array.isArray(e.data.tables)) return;
-  e.source?.postMessage('erp-got-it', ERP_ORIGIN);
-  if (e.data.id === erpLastId) return;
-  erpLastId = e.data.id;
-  erpData = { present: e.data.present, absent: e.data.absent, tables: e.data.tables };
+/* data arrives after the # in the address, which is never sent to a server */
+function erpReceive() {
+  if (!location.hash.startsWith('#erp=')) return;
+  let d = null;
+  try { d = JSON.parse(decodeURIComponent(location.hash.slice(5))); } catch {}
+  history.replaceState(null, '', location.pathname + '#connect');
+  navigate('connect');
+  if (!d || d.type !== 'erp-sync' || !Array.isArray(d.tables)) { toast('Could not read the ERP data.'); return; }
+  erpData = { present: d.present, absent: d.absent, tables: d.tables.filter(Array.isArray), missed: d.missed || [] };
   try { localStorage.setItem('sist-ledger-erp', JSON.stringify(erpData)); } catch {}
-  navigate('connect'); render();
-});
+  render();
+  document.querySelector('[data-action="erp-copy"]')?.scrollIntoView();
+}
+window.addEventListener('hashchange', erpReceive);
 
 function googleGate() {
   if (!GOOGLE_CLIENT_ID || localStorage.getItem('sist-ledger-user') || document.getElementById('gate')) return;
@@ -383,6 +430,7 @@ function googleGate() {
 }
 googleGate();
 render();
+erpReceive();
 </script>
 </body>
 </html>
