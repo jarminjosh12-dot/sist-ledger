@@ -273,5 +273,116 @@ if(pages[location.hash.slice(1)])page=location.hash.slice(1);
 render();
 
 </script>
+<script>
+/* Google sign-in and ERP sync */
+const GOOGLE_CLIENT_ID = '';   // paste the ID ending in .apps.googleusercontent.com
+const ERP_ORIGIN = 'https://erp.sathyabama.ac.in';
+
+/* Runs on the ERP page when the bookmark is tapped. Reads only what is on screen. */
+function erpGrab(SITE) {
+  if (location.hostname !== 'erp.sathyabama.ac.in') { location.href = 'https://erp.sathyabama.ac.in/'; return; }
+  var text = document.body.innerText;
+  var num = function (re) { var m = text.match(re); return m ? Number(m[1]) : null; };
+  var data = { type: 'erp-sync', id: Date.now(),
+    present: num(/Total Present\s*:?\s*(\d+)/i), absent: num(/Total Absent\s*:?\s*(\d+)/i),
+    tables: Array.from(document.querySelectorAll('table')).filter(function (t) { return t.offsetParent; }).map(function (t) {
+      return Array.from(t.rows).map(function (r) { return Array.from(r.cells).map(function (c) { return c.innerText.trim(); }); });
+    }) };
+  var win = window.open(SITE, 'erpsync');
+  if (!win) { alert('Allow pop-ups for the ERP, then tap the bookmark again.'); return; }
+  var origin = new URL(SITE).origin, tries = 0;
+  var timer = setInterval(function () { win.postMessage(data, origin); if (++tries > 40) clearInterval(timer); }, 500);
+  window.addEventListener('message', function done(e) {
+    if (e.origin === origin && e.data === 'erp-got-it') { clearInterval(timer); window.removeEventListener('message', done); }
+  });
+}
+const erpBookmark = 'javascript:(' + erpGrab.toString().replace(/\n\s*/g, ' ') + ')(' + JSON.stringify(location.origin + location.pathname + '#connect') + ')';
+
+let erpData = null, erpLastId = 0;
+try { erpData = JSON.parse(localStorage.getItem('sist-ledger-erp')); } catch {}
+
+function erpSubjects(tables) {
+  const by = {};
+  for (const rows of tables) {
+    const head = (rows[0] || []).map(h => String(h).toLowerCase());
+    const code = head.indexOf('staff code'), who = head.indexOf('staff name'), st = head.indexOf('attendance status');
+    if (code < 0 || st < 0) continue;
+    for (const r of rows.slice(1)) {
+      const s = String(r[st] || '').toLowerCase();
+      const here = /^(present|p|on ?duty|od)$/.test(s);
+      if (!here && !/^(absent|a|leave)$/.test(s)) continue;
+      const x = by[r[code]] ||= { erp: String(r[code]), name: String(r[who] || r[code]).slice(0, 80), attended: 0, total: 0 };
+      x.total++; if (here) x.attended++;
+    }
+  }
+  return Object.values(by);
+}
+function erpPanel() {
+  let out = '<div class="panel page-panel"><h2>Sync from Sathyabama ERP</h2>' +
+    '<ol><li>Copy the code below and save it as a bookmark address.</li><li>Log in to the ERP, open Hourly Attendance, pick your dates and search.</li><li>Tap the bookmark and allow the pop-up.</li></ol>' +
+    '<div class="actions">' + button('Copy bookmark code', 'erp-copy', 'primary') + '<a class="button secondary" href="' + ERP_ORIGIN + '" target="_blank" rel="noopener">Open ERP</a></div>';
+  if (erpData) {
+    const list = erpSubjects(erpData.tables);
+    if (erpData.present != null && erpData.absent != null)
+      out += '<p>ERP overall: ' + erpData.present + ' present, ' + erpData.absent + ' absent.</p>';
+    if (list.length) out += '<ul class="rule-list">' + list.map(s => '<li>' + esc(s.name) + ': ' + s.attended + ' of ' + s.total + '</li>').join('') + '</ul>' + button('Add these to my register', 'erp-apply', 'primary');
+    else out += '<div class="callout">No hourly attendance rows found on that page.</div>';
+    out += erpData.tables.filter(r => r.length > 1).map(r => '<details><summary>Table read from the ERP (' + (r.length - 1) + ' rows)</summary><div style="overflow-x:auto"><table>' +
+      r.map(c => '<tr>' + c.map(v => '<td style="padding:4px 8px">' + esc(v) + '</td>').join('') + '</tr>').join('') + '</table></div></details>').join('');
+  }
+  if (!GOOGLE_CLIENT_ID) out += '<p class="muted">Google sign-in is off until a client ID is added in index.html.</p>';
+  return out + '</div>';
+}
+const oldConnect = connect;
+connect = () => oldConnect().replace('Google sign-in and live Sathyabama ERP connection are not enabled in this version. No college credentials are requested.', 'ERP sync uses a bookmark on your own logged-in ERP page. This site never asks for your college password.') + erpPanel();
+
+document.addEventListener('click', e => {
+  const a = e.target.closest('[data-action]')?.dataset.action;
+  if (a === 'erp-copy') navigator.clipboard.writeText(erpBookmark).then(() => toast('Bookmark code copied.'), () => prompt('Copy this:', erpBookmark));
+  if (a === 'erp-apply') {
+    if (state.demo) { state.subjects = []; state.priorCredits = 0; state.priorPoints = 0; state.demo = false; }
+    erpSubjects(erpData.tables).forEach((n, i) => {
+      const old = state.subjects.find(s => s.erp === n.erp);
+      if (old) Object.assign(old, { attended: n.attended, total: n.total, leave: Math.min(old.leave || 0, n.total - n.attended) });
+      else state.subjects.push({ id: Date.now() + i, erp: n.erp, name: n.name, code: n.erp, attended: n.attended, total: n.total, leave: 0, credits: 3, cae: null, ese: null });
+    });
+    selected = state.subjects[0]?.id; save(); navigate('attendance'); toast('Attendance updated. Rename subjects if needed.');
+  }
+  if (a === 'signout' && GOOGLE_CLIENT_ID) { try { localStorage.removeItem('sist-ledger-user'); } catch {} }
+  if (a === 'reopen' && GOOGLE_CLIENT_ID) googleGate();
+});
+/* keep the ERP link on a subject after it is edited */
+document.getElementById('edit-form').addEventListener('submit', () => {
+  const tags = state.subjects.filter(s => s.erp).map(s => [s.id, s.erp]);
+  setTimeout(() => { tags.forEach(([id, erp]) => { const s = state.subjects.find(x => x.id === id); if (s) s.erp = erp; }); save(); });
+}, true);
+
+window.addEventListener('message', e => {
+  if (e.origin !== ERP_ORIGIN || e.data?.type !== 'erp-sync' || !Array.isArray(e.data.tables)) return;
+  e.source?.postMessage('erp-got-it', ERP_ORIGIN);
+  if (e.data.id === erpLastId) return;
+  erpLastId = e.data.id;
+  erpData = { present: e.data.present, absent: e.data.absent, tables: e.data.tables };
+  try { localStorage.setItem('sist-ledger-erp', JSON.stringify(erpData)); } catch {}
+  navigate('connect'); render();
+});
+
+function googleGate() {
+  if (!GOOGLE_CLIENT_ID || localStorage.getItem('sist-ledger-user') || document.getElementById('gate')) return;
+  const gate = document.createElement('div');
+  gate.id = 'gate';
+  gate.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#fff;color:#111;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:16px;overflow:auto';
+  gate.innerHTML = '<img alt="Person biting a fingertip" src="' + EMBEDDED_ASSETS['sign-in.png'] + '" style="max-width:min(320px,90vw);max-height:50vh;object-fit:contain"><h2>Sign in with Google first</h2><div id="gbtn"></div>';
+  document.body.append(gate);
+  const start = () => {
+    google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: () => { localStorage.setItem('sist-ledger-user', '1'); gate.remove(); } });
+    google.accounts.id.renderButton(document.getElementById('gbtn'), { theme: 'outline', size: 'large' });
+  };
+  if (window.google?.accounts) return start();
+  const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.onload = start; document.head.append(s);
+}
+googleGate();
+render();
+</script>
 </body>
 </html>
